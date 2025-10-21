@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Top-down Racer (Simple)</title>
+  <style>
+    html,body{height:100%;margin:0;background:#111;color:#eee;font-family:Inter,Segoe UI,Arial}
+    #gameWrap{position:relative;width:100%;height:100vh;overflow:hidden;display:flex;align-items:center;justify-content:center}
+    canvas{background:#2b2b2b;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.6)}
+    /* HUD */
+    .hud{position: absolute;left:12px;top:12px;display:flex;gap:8px;flex-direction:column;z-index:10}
+    .panel{background:rgba(0,0,0,0.5);padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.06);backdrop-filter: blur(4px)}
+    .controls-right{position:absolute;right:12px;bottom:12px;display:flex;flex-direction:column;gap:10px;z-index:11}
+    /* joystick */
+    .joystick{position:absolute;left:12px;bottom:12px;width:140px;height:140px;border-radius:50%;background:rgba(255,255,255,0.03);display:flex;align-items:center;justify-content:center;touch-action:none}
+    .stick{width:60px;height:60px;border-radius:50%;background:rgba(255,255,255,0.12);transform:translate(0,0)}
+    /* gas & brake */
+    .btn{width:92px;height:56px;border-radius:12px;background:rgba(255,255,255,0.06);display:flex;align-items:center;justify-content:center;font-weight:700;user-select:none}
+    .gearPanel{position:absolute;right:12px;top:12px;display:flex;flex-direction:column;gap:6px;z-index:11}
+    .gearBtns{display:flex;gap:8px}
+    .small{font-size:13px;color:#ddd}
+    .big{font-size:16px;font-weight:800}
+    /* info center */
+    .centerMsg{position:absolute;left:50%;top:12px;transform:translateX(-50%);z-index:11}
+    @media (max-width:700px){
+      .joystick{width:120px;height:120px}
+      .stick{width:48px;height:48px}
+      .btn{width:84px;height:52px}
+    }
+  </style>
+</head>
+<body>
+  <div id="gameWrap">
+    <canvas id="game" width="1024" height="640"></canvas>
+
+    <div class="hud">
+      <div class="panel">
+        <div id="lapText">Lap: 0 / 2</div>
+        <div id="posText">Pos: 1 / 4</div>
+      </div>
+      <div class="panel">
+        <div id="speedText">Speed: 0</div>
+        <div id="gearText">Gear: N</div>
+        <div id="rpmText">RPM: 0</div>
+      </div>
+      <div class="panel small">
+        <div>Controls (touch or keyboard): Joystick (steer) | Gas: W / Hold button | Brake: S / Hold button | Gear + / - : Arrow Up / Arrow Down</div>
+      </div>
+    </div>
+
+    <div class="gearPanel">
+      <div class="panel gearBtns">
+        <div class="btn" id="gearMinus">-</div>
+        <div class="btn" id="gearPlus">+</div>
+      </div>
+    </div>
+
+    <div class="controls-right">
+      <div class="btn" id="gasBtn">GAS</div>
+      <div class="btn" id="brakeBtn">BRAKE</div>
+    </div>
+
+    <div class="joystick" id="joy">
+      <div class="stick" id="stick"></div>
+    </div>
+
+    <div class="centerMsg" id="centerMsg"></div>
+  </div>
+
+  <script>
+  // --- Simple top-down racing game (no external assets, shapes only) ---
+  (function(){
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+
+    // HUD elements
+    const lapText = document.getElementById('lapText');
+    const posText = document.getElementById('posText');
+    const speedText = document.getElementById('speedText');
+    const gearText = document.getElementById('gearText');
+    const rpmText = document.getElementById('rpmText');
+    const centerMsg = document.getElementById('centerMsg');
+
+    // Controls
+    const joy = document.getElementById('joy');
+    const stick = document.getElementById('stick');
+    const gasBtn = document.getElementById('gasBtn');
+    const brakeBtn = document.getElementById('brakeBtn');
+    const gearPlus = document.getElementById('gearPlus');
+    const gearMinus = document.getElementById('gearMinus');
+
+    // Game config
+    const TOTAL_LAPS = 2;
+    const BOT_COUNT = 3; // as user requested
+    const FORWARD_GEARS = ['1','2','3','4'];
+    const GEARS = ['R','N',...FORWARD_GEARS]; // array: R,N,1..4
+
+    // Track: simple oval path (centerline waypoints) + checkpoints
+    function makeOvalPath(cx,cy,rx,ry,points=40,angleOffset=0){
+      const arr = [];
+      for(let i=0;i<points;i++){const a = (i/points)*Math.PI*2 + angleOffset; arr.push({x:cx+Math.cos(a)*rx,y:cy+Math.sin(a)*ry});}
+      return arr;
+    }
+
+    const trackCenter = {x:W/2,y:H/2};
+    const centerline = makeOvalPath(trackCenter.x,trackCenter.y,350,200,64,-Math.PI/2);
+    // create checkpoints (few points around the oval) - we'll use them for lap counting
+    const checkpoints = [ centerline[0], centerline[16], centerline[32], centerline[48] ];
+
+    // Utility
+    function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+    function length(x,y){return Math.sqrt(x*x+y*y)}
+    function dist(a,b){const dx=a.x-b.x, dy=a.y-b.y; return Math.sqrt(dx*dx+dy*dy)}
+
+    // Car class
+    class Car{
+      constructor(x,y,heading,color='cyan',isPlayer=false){
+        this.x = x; this.y = y; this.heading = heading; // rad
+        this.vx = 0; this.vy = 0; this.speed = 0;
+        this.width = 28; this.height = 14;
+        this.color = color;
+        this.isPlayer = isPlayer;
+        this.mass = 1200; // arbitrary
+        this.maxEngineForce = 18000; // base engine force
+        this.brakeForce = 35000;
+        // gear state
+        this.gearIndex = GEARS.indexOf('N');
+        this.gear = GEARS[this.gearIndex];
+        this.gearRatios = {'R':-2.0,'N':0,'1':3.2,'2':2.1,'3':1.4,'4':1.0};
+        this.throttle = 0; this.brake = 0; this.steer = 0; // -1..1
+        this.maxSteerAngle = Math.PI/3; // radians *per* some factor
+        this.wheelBase = 20;
+        // lap/cp state
+        this.currentCheckpoint = 0;
+        this.laps = 0;
+        // misc
+        this.id = Math.random().toString(36).slice(2,7);
+      }
+      update(dt){
+        // compute force from throttle and gear
+        const gearKey = this.gear;
+        const ratio = this.gearRatios[gearKey] ?? 0;
+        // if neutral, no drive; if reverse negative ratio
+        const engineTorque = this.maxEngineForce * this.throttle * ratio;
+        // acceleration scalar along heading
+        const accel = engineTorque / this.mass;
+        // drag
+        const drag = 0.0025 * this.speed * this.speed;
+        // apply forces
+        let forwardAcc = accel - drag - (this.brake * (this.brakeForce/this.mass));
+        // integrate velocity in heading direction
+        this.vx += Math.cos(this.heading) * forwardAcc * dt;
+        this.vy += Math.sin(this.heading) * forwardAcc * dt;
+        // speed
+        this.speed = Math.sqrt(this.vx*this.vx + this.vy*this.vy);
+        // steering: change heading proportional to steer * speed
+        // steering sensitivity reduces at higher speed
+        const turnRate = this.steer * (1.6 - (this.speed/300)) * 2.2 * (Math.PI/180) * 180; // tuned
+        // simpler: heading += steer * factor * dt * speed
+        this.heading += this.steer * (0.8 + Math.min(this.speed/200,1)) * 0.03 * dt * (this.speed/80 + 0.2);
+        // position update
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+        // simulate friction to gradually slow when no throttle
+        this.vx *= 0.997; this.vy *= 0.997;
+
+        // cap speed
+        const maxSpeedForGear = 60 * ( (this.gear in this.gearRatios) ? Math.abs(1/this.gearRatios[this.gear]) * 5 : 1 );
+        // cap at reasonable number
+        const absoluteCap = 420; // arbitrary high cap
+        if(this.speed > absoluteCap){ this.vx *= 0.98; this.vy *= 0.98; this.speed = Math.sqrt(this.vx*this.vx + this.vy*this.vy); }
+
+        // update lap/checkpoints
+        this.checkCheckpoints();
+      }
+      checkCheckpoints(){
+        // test proximity to current checkpoint
+        const cp = checkpoints[this.currentCheckpoint];
+        const d = dist({x:this.x,y:this.y}, cp);
+        if(d < 36){
+          this.currentCheckpoint = (this.currentCheckpoint + 1) % checkpoints.length;
+          // if we wrapped to first checkpoint, count lap
+          if(this.currentCheckpoint === 0){
+            this.laps += 1;
+          }
+        }
+      }
+      setGearIndex(i){
+        if(i < 0) i = 0; if(i >= GEARS.length) i = GEARS.length-1;
+        this.gearIndex = i; this.gear = GEARS[this.gearIndex];
+      }
+      draw(ctx){
+        ctx.save();
+        ctx.translate(this.x,this.y);
+        ctx.rotate(this.heading);
+        // car body
+        ctx.fillStyle = this.color;
+        roundRect(ctx, -this.width/2, -this.height/2, this.width, this.height, 3);
+        ctx.fill();
+        // windshield
+        ctx.fillStyle = 'rgba(255,255,255,0.12)';
+        ctx.fillRect(-this.width/6, -this.height/2, this.width/3, this.height/3);
+        // wheels simple
+        ctx.fillStyle = '#111';
+        ctx.fillRect(-this.width/2, -this.height/1.8, this.width*0.15, this.height*0.25);
+        ctx.fillRect(this.width/2 - this.width*0.15, -this.height/1.8, this.width*0.15, this.height*0.25);
+        ctx.fillRect(-this.width/2, this.height/1.5 - this.height*0.2, this.width*0.15, this.height*0.25);
+        ctx.fillRect(this.width/2 - this.width*0.15, this.height/1.5 - this.height*0.2, this.width*0.15, this.height*0.25);
+        ctx.restore();
+      }
+    }
+
+    function roundRect(ctx,x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+
+    // Input manager
+    const Input = { steer:0, throttle:0, brake:0, gearChange:0 };
+    // joystick handling
+    let joyActive=false, joyCenter=null;
+    function joyStart(e){ e.preventDefault(); joyActive=true; const rect = joy.getBoundingClientRect(); joyCenter = {x:rect.left + rect.width/2, y:rect.top + rect.height/2}; updateStick(e); }
+    function joyMove(e){ if(!joyActive) return; updateStick(e); }
+    function joyEnd(e){ joyActive=false; stick.style.transform='translate(0px,0px)'; Input.steer = 0; }
+    function updateStick(e){
+      const touch = e.touches ? e.touches[0] : e;
+      const dx = (touch.clientX - joyCenter.x);
+      const dy = (touch.clientY - joyCenter.y);
+      const max = 48; // radius
+      const nx = clamp(dx / max, -1, 1);
+      const ny = clamp(dy / max, -1, 1);
+      // use nx for steer
+      Input.steer = clamp(nx, -1, 1);
+      const tx = nx * max; const ty = ny * max;
+      stick.style.transform = `translate(${tx}px,${ty}px)`;
+    }
+
+    joy.addEventListener('touchstart', joyStart); joy.addEventListener('touchmove', joyMove); joy.addEventListener('touchend', joyEnd);
+    joy.addEventListener('mousedown', joyStart); window.addEventListener('mousemove', joyMove); window.addEventListener('mouseup', joyEnd);
+
+    let gasHeld=false, brakeHeld=false;
+    gasBtn.addEventListener('touchstart', (e)=>{e.preventDefault(); gasHeld=true}); gasBtn.addEventListener('touchend',(e)=>{e.preventDefault(); gasHeld=false});
+    gasBtn.addEventListener('mousedown',(e)=>{e.preventDefault(); gasHeld=true}); window.addEventListener('mouseup',()=>{gasHeld=false});
+    brakeBtn.addEventListener('touchstart', (e)=>{e.preventDefault(); brakeHeld=true}); brakeBtn.addEventListener('touchend',(e)=>{e.preventDefault(); brakeHeld=false});
+    brakeBtn.addEventListener('mousedown',(e)=>{e.preventDefault(); brakeHeld=true}); window.addEventListener('mouseup',()=>{brakeHeld=false});
+
+    gearPlus.addEventListener('click', ()=>{ player.setGearIndex(player.gearIndex+1); updateGearUI(); });
+    gearMinus.addEventListener('click', ()=>{ player.setGearIndex(player.gearIndex-1); updateGearUI(); });
+
+    // keyboard fallback
+    const keys = {};
+    window.addEventListener('keydown',(e)=>{keys[e.key.toLowerCase()] = true;});
+    window.addEventListener('keyup',(e)=>{keys[e.key.toLowerCase()] = false;});
+
+    // spawn player and bots
+    const start = {x: centerline[0].x - 0, y: centerline[0].y + 60};
+    const player = new Car(start.x, start.y, -Math.PI/2, '#66e0ff', true);
+    player.setGearIndex(GEARS.indexOf('N'));
+    const cars = [player];
+    // spawn bots behind player
+    for(let i=0;i<BOT_COUNT;i++){
+      const offset = (i+1) * 40;
+      const c = new Car(start.x - offset, start.y + (i*12), -Math.PI/2, ['#ff6b6b','#ffd866','#9bff8a'][i%3], false);
+      c.setGearIndex(GEARS.indexOf('1'));
+      c.throttle = 0.4;
+      cars.push(c);
+    }
+
+    // simple AI controller (waypoint following)
+    class SimpleAI{
+      constructor(car){ this.car = car; this.wpIndex = 0; }
+      update(dt){
+        const wp = centerline[this.wpIndex];
+        // direction to waypoint
+        const dx = wp.x - this.car.x, dy = wp.y - this.car.y;
+        const targetAngle = Math.atan2(dy,dx);
+        let rel = normalizeAngle(targetAngle - this.car.heading);
+        // steering control
+        this.car.steer = clamp(rel*2/(Math.PI), -1,1);
+        // throttle/brake control based on angle and speed
+        const speed = this.car.speed;
+        if(Math.abs(rel) > 0.6){ this.car.throttle = 0.2; this.car.brake = 0.2; }
+        else if(speed < 120) { this.car.throttle = 0.55; this.car.brake = 0; }
+        else { this.car.throttle = 0.2; this.car.brake = 0.05; }
+        // advance waypoint when close
+        if(Math.hypot(dx,dy) < 36){ this.wpIndex = (this.wpIndex + 6) % centerline.length; }
+        // simple automatic gear shifting based on speed thresholds
+        if(this.car.speed > 160) this.car.setGearIndex(GEARS.indexOf('4'));
+        else if(this.car.speed > 120) this.car.setGearIndex(GEARS.indexOf('3'));
+        else if(this.car.speed > 80) this.car.setGearIndex(GEARS.indexOf('2'));
+        else this.car.setGearIndex(GEARS.indexOf('1'));
+      }
+    }
+
+    const ais = [];
+    for(let i=1;i<cars.length;i++){ ais.push(new SimpleAI(cars[i])); }
+
+    // helpers
+    function normalizeAngle(a){ while(a<-Math.PI) a += Math.PI*2; while(a>Math.PI) a -= Math.PI*2; return a; }
+
+    // race state
+    let raceOver=false; let winner=null;
+
+    // main loop
+    let last = performance.now();
+    function loop(now){
+      const dt = Math.min(0.03, (now - last) / 1000); last = now;
+      step(dt);
+      render();
+      if(!raceOver) requestAnimationFrame(loop);
+    }
+
+    function step(dt){
+      // update input into player
+      const keyboardSteer = (keys['arrowleft']? -1:0) + (keys['arrowright']? 1:0);
+      if(Math.abs(Input.steer) < 0.001) Input.steer = keyboardSteer;
+      Input.throttle = gasHeld || keys['w'] ? 1 : 0;
+      Input.brake = brakeHeld || keys['s'] ? 1 : 0;
+      // gear keys up/down
+      if(keys['arrowup']){ player.setGearIndex(player.gearIndex+1); keys['arrowup']=false; }
+      if(keys['arrowdown']){ player.setGearIndex(player.gearIndex-1); keys['arrowdown']=false; }
+
+      // apply to player
+      player.steer = clamp(Input.steer, -1,1);
+      // throttle effect: if gear N, throttle doesn't push
+      if(player.gear === 'N'){ player.throttle = 0; }
+      else { player.throttle = Input.throttle; }
+      player.brake = Input.brake;
+
+      // update AI
+      ais.forEach(ai=>ai.update(dt));
+
+      // update all cars
+      cars.forEach(c=>c.update(dt));
+
+      // simple collision car-car (circle approx)
+      for(let i=0;i<cars.length;i++) for(let j=i+1;j<cars.length;j++){
+        const a=cars[i], b=cars[j];
+        const d = dist(a,b); const minD = 28;
+        if(d < minD && d>0){
+          const nx=(b.x-a.x)/d, ny=(b.y-a.y)/d;
+          const overlap = (minD - d)/2;
+          a.x -= nx*overlap; a.y -= ny*overlap; b.x += nx*overlap; b.y += ny*overlap;
+          // exchange velocities a bit
+          const vx = (a.vx - b.vx)*0.5; const vy = (a.vy - b.vy)*0.5;
+          a.vx -= vx; a.vy -= vy; b.vx += vx; b.vy += vy;
+        }
+      }
+
+      // determine positions (ranking by laps then distance along centerline)
+      const ranking = cars.slice().sort((A,B)=>{ if(A.laps !== B.laps) return B.laps - A.laps; return (B.currentCheckpoint - A.currentCheckpoint) || ((B.x+B.y) - (A.x+A.y)); });
+      const playerRank = ranking.indexOf(player) + 1;
+
+      // update HUD
+      lapText.innerText = `Lap: ${player.laps} / ${TOTAL_LAPS}`;
+      posText.innerText = `Pos: ${playerRank} / ${cars.length}`;
+      speedText.innerText = `Speed: ${Math.round(player.speed)}`;
+      gearText.innerText = `Gear: ${player.gear}`;
+      rpmText.innerText = `RPM: ${Math.round(Math.abs(player.speed) * (player.gear in player.gearRatios ? Math.abs(player.gearRatios[player.gear]) : 1)* 4)}`;
+
+      // check finish
+      cars.forEach(c=>{
+        if(c.laps >= TOTAL_LAPS){ // winner
+          if(!raceOver){ raceOver=true; winner = c; centerMsg.innerHTML = (c===player? '<div class="panel big">YOU WIN!</div>' : '<div class="panel big">YOU LOSE</div>'); }
+        }
+      });
+
+      updateGearUI();
+    }
+
+    function updateGearUI(){ gearText.innerText = `Gear: ${player.gear}`; }
+
+    function render(){
+      ctx.clearRect(0,0,W,H);
+      // draw track background
+      drawTrack();
+      // draw centerline for debug
+      ctx.save(); ctx.globalAlpha=0.18; ctx.beginPath(); for(let i=0;i<centerline.length;i++){const p=centerline[i]; if(i===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);} ctx.closePath(); ctx.strokeStyle='#222'; ctx.lineWidth=4; ctx.stroke(); ctx.restore();
+
+      // draw checkpoints
+      checkpoints.forEach((cp,i)=>{ ctx.beginPath(); ctx.arc(cp.x,cp.y,20,0,Math.PI*2); ctx.fillStyle = i===0? 'rgba(255,255,255,0.04)':'rgba(255,255,255,0.02)'; ctx.fill(); ctx.strokeStyle='rgba(255,255,255,0.06)'; ctx.stroke(); });
+
+      // draw finish line (a thin line near checkpoint 0)
+      const f = checkpoints[0]; ctx.strokeStyle='#fff'; ctx.beginPath(); ctx.moveTo(f.x-30,f.y-8); ctx.lineTo(f.x+30,f.y+8); ctx.stroke();
+
+      // draw cars (order by y for simple overlapping)
+      const sortedByY = cars.slice().sort((a,b)=>a.y-b.y);
+      sortedByY.forEach(c=>c.draw(ctx));
+
+      // draw HUD overlays on canvas if wanted
+      // draw minimap: small circle showing cars around
+      ctx.save(); ctx.globalAlpha=0.9; ctx.translate(12,12); ctx.fillStyle='rgba(0,0,0,0.35)'; roundRect(ctx,0,0,160,80,8); ctx.fill(); ctx.strokeStyle='rgba(255,255,255,0.05)'; ctx.stroke();
+      ctx.fillStyle='#ddd'; ctx.fillText('Minimap (rough)',10,16);
+      // little dots
+      ctx.restore();
+    }
+
+    function drawTrack(){
+      // simple grass + road band
+      ctx.fillStyle = '#2b2b2b'; ctx.fillRect(0,0,W,H);
+      // draw road as thick stroked path along centerline
+      ctx.save(); ctx.lineWidth = 120; ctx.strokeStyle = '#444'; ctx.beginPath(); for(let i=0;i<centerline.length;i++){const p=centerline[i]; if(i===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);} ctx.closePath(); ctx.stroke(); ctx.restore();
+      // inner track color
+      ctx.save(); ctx.lineWidth = 70; ctx.strokeStyle = '#2f2f2f'; ctx.beginPath(); for(let i=0;i<centerline.length;i++){const p=centerline[i]; if(i===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);} ctx.closePath(); ctx.stroke(); ctx.restore();
+      // lane markings (dashed)
+      ctx.save(); ctx.setLineDash([12,12]); ctx.lineDashOffset = (Date.now()/40)%24; ctx.strokeStyle='rgba(255,255,255,0.06)'; ctx.lineWidth=2; ctx.beginPath(); for(let i=0;i<centerline.length;i++){const p=centerline[i]; if(i===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);} ctx.closePath(); ctx.stroke(); ctx.restore();
+    }
+
+    // start loop
+    requestAnimationFrame(loop);
+
+    // utility: briefly show message
+    centerMsg.innerHTML = '<div class="panel">Race: 2 laps — 3 bots — 4 gears + N + R</div>';
+    setTimeout(()=>centerMsg.innerHTML = '', 1600);
+
+  })();
+  </script>
+</body>
+</html>
